@@ -59,7 +59,8 @@ def save_settings(s):
 
 
 def _launch_cmd():
-    exe = Path(sys.executable)
+    # the real interpreter, not a venv launcher stub (those spawn a child process)
+    exe = Path(getattr(sys, "_base_executable", sys.executable))
     pyw = exe.with_name("pythonw.exe")
     if pyw.exists():
         exe = pyw
@@ -99,43 +100,44 @@ def light_theme():
 # ---------- drawing ----------
 
 def level_color(level, charging=False):
+    # Tailwind-style palette: emerald / amber / rose, sky for charging, slate when unknown
     if level is None:
-        return QColor(150, 150, 150)
+        return QColor("#64748B")
     if charging:
-        return QColor(80, 170, 255)
-    if level <= 20:
-        return QColor(235, 70, 60)
-    if level <= 50:
-        return QColor(245, 190, 40)
-    return QColor(70, 200, 100)
+        return QColor("#0EA5E9")
+    if level <= 10:
+        return QColor("#F43F5E")
+    if level <= 30:
+        return QColor("#F59E0B")
+    return QColor("#059669")
 
 
 def render_icon(dev: Device | None) -> QIcon:
+    # Rounded tile with a white number, same look as the EcoFlow widget next to it
     size = 64
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     if dev is None or dev.level is None:
-        text, color = "–", QColor(150, 150, 150)
+        text, color = "–", level_color(None)
     else:
         text = str(dev.level)
-        color = level_color(dev.level, dev.charging)
-        if not dev.connected:
-            color = color.darker(180)
-    font = QFont("Segoe UI", 10, QFont.Black)
-    font.setPixelSize({1: 62, 2: 56, 3: 40}.get(len(text), 40))
+        color = level_color(dev.level, dev.charging) if dev.connected else level_color(None)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(color)
+    p.drawRoundedRect(QRect(0, 0, size, size), 14, 14)
+    font = QFont("Segoe UI", 10, QFont.Bold)
+    font.setPixelSize(40 if len(text) <= 2 else 30)  # same sizes as the EcoFlow widget
     path = QPainterPath()
     path.addText(0, 0, font, text)
     br = path.boundingRect()
-    path.translate((size - br.width()) / 2 - br.x(), (size - br.height()) / 2 - br.y())
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    # dark outline keeps the number readable on both light and dark taskbars
-    p.setPen(QPen(QColor(20, 20, 20), 6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    p.drawPath(path)
-    p.fillPath(path, color)
+    dy = -4 if dev is not None and dev.charging else 0
+    path.translate((size - br.width()) / 2 - br.x(), (size - br.height()) / 2 - br.y() + dy)
+    p.fillPath(path, QColor("white"))
     if dev is not None and dev.charging:  # white line under the number = charging
-        p.fillRect(8, size - 7, size - 16, 6, QColor(20, 20, 20))
-        p.fillRect(10, size - 6, size - 20, 4, QColor(255, 255, 255))
+        p.setBrush(QColor("white"))
+        p.drawRoundedRect(QRect(16, size - 8, size - 32, 4), 2, 2)
     p.end()
     return QIcon(pm)
 
