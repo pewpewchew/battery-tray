@@ -20,6 +20,7 @@ from .model import Device
 APP_NAME = "BatteryTray"
 DATA_DIR = Path(os.environ.get("APPDATA", ".")) / APP_NAME
 SETTINGS_PATH = DATA_DIR / "settings.json"
+LAST_DEVICES_PATH = DATA_DIR / "last_devices.json"  # survives restarts: sleeping devices don't answer
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULTS = {"icon_device": "auto", "show_offline": True, "low_threshold": 20, "interval": 60,
             "hidden": []}
@@ -221,7 +222,13 @@ class Popup(QWidget):
             if dev.charging:
                 info.append("заряжается")
             if not dev.connected:
-                info.append("нет связи")
+                if dev.key.startswith("bt:"):
+                    info.append("нет связи")
+                else:  # Logitech devices drop off the receiver while asleep
+                    when = time.strftime("%H:%M", time.localtime(dev.seen)) if dev.seen else "?"
+                    if dev.seen and time.time() - dev.seen > 20 * 3600:
+                        when = time.strftime("%d.%m %H:%M", time.localtime(dev.seen))
+                    info.append(f"спит, данные от {when}")
             if dev.approx:
                 info.append("примерно")
             meta = QLabel(" · ".join(info))
@@ -273,7 +280,7 @@ class App:
     def __init__(self, qapp: QApplication):
         self.qapp = qapp
         self.settings = load_settings()
-        self.devices: dict[str, Device] = {}
+        self.devices: dict[str, Device] = self._load_last()
         self.last_update = 0.0
         self.low_notified: set[str] = set()
         self.lock = threading.Lock()
@@ -332,6 +339,9 @@ class App:
             if d.name.lower() not in seen:
                 seen.add(d.name.lower())
                 unique.append(d)
+        now = time.time()
+        for d in unique:
+            d.seen = now
         with self.lock:
             new = {d.key: d for d in unique}
             # Logitech/G HUB devices vanish when asleep: keep the last value, marked offline
@@ -340,7 +350,25 @@ class App:
                     old.connected = False
                     new[k] = old
             self.devices = new
-            self.last_update = time.time()
+            self.last_update = now
+            # Windows keeps Bluetooth levels itself; remember the rest across restarts
+            keep = [vars(d) for d in new.values() if not d.key.startswith("bt:")]
+        try:
+            LAST_DEVICES_PATH.write_text(json.dumps(keep, ensure_ascii=False, indent=1), "utf-8")
+        except Exception:
+            log.exception("could not save last devices")
+
+    @staticmethod
+    def _load_last():
+        try:
+            items = json.loads(LAST_DEVICES_PATH.read_text("utf-8"))
+            devs = [Device(**{**i, "connected": False}) for i in items]
+            return {d.key: d for d in devs}
+        except FileNotFoundError:
+            return {}
+        except Exception:
+            log.exception("could not read last devices")
+            return {}
 
     def _worker(self):
         while not self.stopping:
