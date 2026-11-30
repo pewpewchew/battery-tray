@@ -1,5 +1,7 @@
 import ctypes
 import json
+import logging
+import logging.handlers
 import os
 import sys
 import threading
@@ -16,9 +18,19 @@ from . import bluetooth, ghub, logitech
 from .model import Device
 
 APP_NAME = "BatteryTray"
-SETTINGS_PATH = Path(os.environ.get("APPDATA", ".")) / APP_NAME / "settings.json"
+DATA_DIR = Path(os.environ.get("APPDATA", ".")) / APP_NAME
+SETTINGS_PATH = DATA_DIR / "settings.json"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-DEFAULTS = {"icon_device": "auto", "show_offline": True, "low_threshold": 20, "interval": 60}
+DEFAULTS = {"icon_device": "auto", "show_offline": True, "low_threshold": 20, "interval": 60,
+            "hidden": []}
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+log = logging.getLogger(APP_NAME)
+log.setLevel(logging.INFO)
+_handler = logging.handlers.RotatingFileHandler(DATA_DIR / "battery-tray.log", maxBytes=300_000,
+                                                backupCount=1, encoding="utf-8")
+_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+log.addHandler(_handler)
 
 KIND_LABEL = {"mouse": "Мышь", "keyboard": "Клавиатура", "headset": "Наушники",
               "phone": "Телефон", "presenter": "Презентер", "remote": "Пульт", "device": "Устройство"}
@@ -30,10 +42,12 @@ KIND_GLYPH = {"mouse": "", "keyboard": "", "headset": "",
 # ---------- settings / autostart / theme ----------
 
 def load_settings():
+    s = json.loads(json.dumps(DEFAULTS))  # deep copy: "hidden" is a list we mutate
     try:
-        return {**DEFAULTS, **json.loads(SETTINGS_PATH.read_text("utf-8"))}
+        s.update(json.loads(SETTINGS_PATH.read_text("utf-8")))
     except Exception:
-        return dict(DEFAULTS)
+        pass
+    return s
 
 
 def save_settings(s):
@@ -119,6 +133,9 @@ def render_icon(dev: Device | None) -> QIcon:
     p.setPen(QPen(QColor(20, 20, 20), 6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     p.drawPath(path)
     p.fillPath(path, color)
+    if dev is not None and dev.charging:  # white line under the number = charging
+        p.fillRect(8, size - 7, size - 16, 6, QColor(20, 20, 20))
+        p.fillRect(10, size - 6, size - 20, 4, QColor(255, 255, 255))
     p.end()
     return QIcon(pm)
 
@@ -277,9 +294,14 @@ class App:
         threading.Thread(target=self._worker, daemon=True).start()
 
     # --- data ---
-    def visible_devices(self):
+    def all_devices(self):
         with self.lock:
-            devs = list(self.devices.values())
+            return sort_devices(self.devices.values())
+
+    def visible_devices(self):
+        hidden = set(self.settings["hidden"])
+        with self.lock:
+            devs = [d for d in self.devices.values() if d.key not in hidden]
         if not self.settings["show_offline"]:
             devs = [d for d in devs if d.connected]
         return sort_devices(devs)
@@ -301,8 +323,8 @@ class App:
         for scanner in (bluetooth.scan, ghub.scan, logitech.scan):
             try:
                 found.extend(scanner())
-            except Exception as e:  # one broken source shouldn't kill the others
-                print(f"{scanner.__module__}: {e}", file=sys.stderr)
+            except Exception:  # one broken source shouldn't kill the others
+                log.exception("%s scan failed", scanner.__module__)
         seen, unique = set(), []  # G HUB and raw HID++ may report the same device
         for d in found:
             if d.name.lower() not in seen:
@@ -378,6 +400,14 @@ class App:
             group.addAction(a)
             m.addAction(a)
         m.addSeparator()
+        shown = m.addMenu("Показывать устройства")
+        hidden = set(self.settings["hidden"])
+        for d in self.all_devices():
+            a = shown.addAction(d.name, lambda _=False, key=d.key: self._toggle_hidden(key))
+            a.setCheckable(True)
+            a.setChecked(d.key not in hidden)
+        if shown.isEmpty():
+            shown.addAction("(пока нет устройств)").setEnabled(False)
         m.addAction("Обновить сейчас", self.wake.set)
         off = m.addAction("Показывать отключённые", self._toggle_offline)
         off.setCheckable(True)
@@ -385,11 +415,23 @@ class App:
         auto_run = m.addAction("Запускать вместе с Windows", self._toggle_autostart)
         auto_run.setCheckable(True)
         auto_run.setChecked(autostart_enabled())
+        m.addAction("Открыть папку с настройками и логом", lambda: os.startfile(DATA_DIR))
         m.addSeparator()
         m.addAction("Выход", self.quit)
 
     def _select(self, key):
         self.settings["icon_device"] = key
+        save_settings(self.settings)
+        self.refresh_ui()
+
+    def _toggle_hidden(self, key):
+        hidden = self.settings["hidden"]
+        if key in hidden:
+            hidden.remove(key)
+        else:
+            hidden.append(key)
+            if self.settings["icon_device"] == key:
+                self.settings["icon_device"] = "auto"
         save_settings(self.settings)
         self.refresh_ui()
 
@@ -415,8 +457,15 @@ def _single_instance():
 
 
 def main():
+    if "--enable-autostart" in sys.argv:
+        set_autostart(True)
     if not _single_instance():
         return
+    log.info("started")
+    # pythonw has no console: send anything unexpected to the log file instead of losing it
+    sys.excepthook = lambda *exc: log.error("unhandled error", exc_info=exc)
+    threading.excepthook = lambda a: log.error("unhandled error in %s", a.thread,
+                                               exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     qapp = QApplication(sys.argv)
     qapp.setQuitOnLastWindowClosed(False)
     qapp.setApplicationName(APP_NAME)
