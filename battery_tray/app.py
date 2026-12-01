@@ -269,6 +269,10 @@ class Popup(QWidget):
             h.addWidget(pct)
             lay.addWidget(row)
 
+        # On a rebuild of an open popup Qt shows new children only later (queued),
+        # so the size hint would be 0. Show them now.
+        frame.show()
+
     def set_busy(self):
         # Update in place: rebuilding here would delete the button that is being clicked
         if self.layout():
@@ -277,7 +281,9 @@ class Popup(QWidget):
 
     def show_near_tray(self, tray_geom: QRect):
         self.build()
-        self.adjustSize()
+        # A freshly built layout isn't applied yet, so height() would still be 0 on a rebuild
+        self.layout().activate()
+        self.resize(self.WIDTH, self.sizeHint().height())
         screen = QApplication.screenAt(tray_geom.center() if tray_geom.isValid() else QCursor.pos()) \
             or QApplication.primaryScreen()
         avail = screen.availableGeometry()
