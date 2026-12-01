@@ -12,7 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar,
-                               QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
 from . import bluetooth, ghub, logitech
 from .model import Device
@@ -184,11 +184,27 @@ class Popup(QWidget):
         title = QLabel("Заряд устройств")
         title.setStyleSheet(f"color:{fg}; font: 600 11pt 'Segoe UI';")
         upd = self.app.last_update
-        when = QLabel("обновлено " + time.strftime("%H:%M", time.localtime(upd)) if upd else "обновление…")
+        busy = self.app.refreshing or not upd
+        when = QLabel("обновление…" if busy else "обновлено " + time.strftime("%H:%M", time.localtime(upd)))
         when.setStyleSheet(f"color:{sub}; font: 9pt 'Segoe UI';")
+        hover = "#e5e5e5" if light else "#3a3a3a"
+        btn = QToolButton()
+        btn.setText("")  # Segoe MDL2 "Refresh"
+        btn.setToolTip("Обновить сейчас")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFixedSize(28, 28)
+        btn.setEnabled(not busy)
+        btn.setStyleSheet(f"QToolButton {{ color:{fg}; background:transparent; border:none; border-radius:6px;"
+                          f" font: 11pt 'Segoe MDL2 Assets'; }}"
+                          f"QToolButton:hover {{ background:{hover}; }}"
+                          f"QToolButton:disabled {{ color:{sub}; }}")
+        btn.clicked.connect(self.app.refresh_now)
+        self.when_label, self.refresh_btn = when, btn
         head.addWidget(title)
         head.addStretch()
         head.addWidget(when)
+        head.addSpacing(4)
+        head.addWidget(btn)
         lay.addLayout(head)
 
         devs = self.app.visible_devices()
@@ -253,6 +269,12 @@ class Popup(QWidget):
             h.addWidget(pct)
             lay.addWidget(row)
 
+    def set_busy(self):
+        # Update in place: rebuilding here would delete the button that is being clicked
+        if self.layout():
+            self.when_label.setText("обновление…")
+            self.refresh_btn.setEnabled(False)
+
     def show_near_tray(self, tray_geom: QRect):
         self.build()
         self.adjustSize()
@@ -285,6 +307,7 @@ class App:
         self.low_notified: set[str] = set()
         self.lock = threading.Lock()
         self.wake = threading.Event()
+        self.refreshing = False
         self.stopping = False
 
         self.bridge = Bridge()
@@ -373,11 +396,17 @@ class App:
     def _worker(self):
         while not self.stopping:
             self.scan()
+            self.refreshing = False
             self.bridge.updated.emit()
             self.wake.wait(self.settings["interval"])
             self.wake.clear()
 
     # --- UI (main thread) ---
+    def refresh_now(self):
+        self.refreshing = True
+        self.popup.set_busy()
+        self.wake.set()
+
     def refresh_ui(self):
         self.tray.setIcon(render_icon(self.icon_device()))
         parts = [f"{d.name}: {d.level}%" + ("" if d.connected else " (офлайн)")
@@ -438,7 +467,7 @@ class App:
             a.setChecked(d.key not in hidden)
         if shown.isEmpty():
             shown.addAction("(пока нет устройств)").setEnabled(False)
-        m.addAction("Обновить сейчас", self.wake.set)
+        m.addAction("Обновить сейчас", self.refresh_now)
         off = m.addAction("Показывать отключённые", self._toggle_offline)
         off.setCheckable(True)
         off.setChecked(self.settings["show_offline"])
